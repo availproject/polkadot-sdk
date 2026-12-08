@@ -289,6 +289,14 @@ pub enum MultiSignature {
 	Ecdsa(ecdsa::Signature),
 	/// An ECDSA/SECP256k1 signature but with a different address derivation.
 	Eth(ecdsa::KeccakSignature),
+	/// A BLS12-381 signature and its non-recoverable public key.
+	#[codec(index = 4)]
+	Bls381 {
+		/// The BLS12-381 signature over the transaction signing payload.
+		signature: sp_core::bls381::Signature,
+		/// The public key used to verify the signature and derive the account ID.
+		public: sp_core::bls381::Public,
+	},
 }
 
 impl From<ed25519::Signature> for MultiSignature {
@@ -342,6 +350,12 @@ impl TryFrom<MultiSignature> for ecdsa::Signature {
 	}
 }
 
+impl From<(sp_core::bls381::Signature, sp_core::bls381::Public)> for MultiSignature {
+	fn from((signature, public): (sp_core::bls381::Signature, sp_core::bls381::Public)) -> Self {
+		Self::Bls381 { signature, public }
+	}
+}
+
 /// Public key for any known crypto algorithm.
 #[derive(
 	Eq, PartialEq, Ord, PartialOrd, Clone, Encode, Decode, DecodeWithMemTracking, Debug, TypeInfo,
@@ -361,15 +375,20 @@ pub enum MultiSigner {
 	/// `pallet_revive`. This means that the same public key controls two accounts. But
 	/// this is already the case due to `pallet_revive`'s address mapping.
 	Eth(ecdsa::KeccakPublic),
+	/// A BLS12-381 identity.
+	#[codec(index = 4)]
+	Bls381(sp_core::bls381::Public),
 }
 
 impl FromEntropy for MultiSigner {
 	fn from_entropy(input: &mut impl codec::Input) -> Result<Self, codec::Error> {
-		Ok(match input.read_byte()? % 4 {
+		Ok(match input.read_byte()? % 5 {
 			0 => Self::Ed25519(FromEntropy::from_entropy(input)?),
 			1 => Self::Sr25519(FromEntropy::from_entropy(input)?),
 			2 => Self::Ecdsa(FromEntropy::from_entropy(input)?),
-			3.. => Self::Eth(FromEntropy::from_entropy(input)?),
+			3 => Self::Eth(FromEntropy::from_entropy(input)?),
+			4 => Self::Bls381(FromEntropy::from_entropy(input)?),
+			_ => unreachable!("variant index is bounded by the number of schemes"),
 		})
 	}
 }
@@ -389,6 +408,7 @@ impl AsRef<[u8]> for MultiSigner {
 			Self::Sr25519(ref who) => who.as_ref(),
 			Self::Ecdsa(ref who) => who.as_ref(),
 			Self::Eth(ref who) => who.as_ref(),
+			Self::Bls381(ref who) => who.as_ref(),
 		}
 	}
 }
@@ -397,6 +417,10 @@ impl traits::IdentifyAccount for MultiSigner {
 	type AccountId = AccountId32;
 	fn into_account(self) -> AccountId32 {
 		match self {
+			Self::Bls381(who) => {
+				// Bind accounts to this scheme as well as the public key.
+				sp_io::hashing::blake2_256(&(b"avail:bls381:account:v1", who).encode()).into()
+			},
 			Self::Ed25519(who) => <[u8; 32]>::from(who).into(),
 			Self::Sr25519(who) => <[u8; 32]>::from(who).into(),
 			Self::Ecdsa(who) => sp_io::hashing::blake2_256(who.as_ref()).into(),
@@ -411,6 +435,22 @@ impl traits::IdentifyAccount for MultiSigner {
 				address[..20].copy_from_slice(eth_address);
 				address.into()
 			},
+		}
+	}
+}
+
+impl From<sp_core::bls381::Public> for MultiSigner {
+	fn from(public: sp_core::bls381::Public) -> Self {
+		Self::Bls381(public)
+	}
+}
+
+impl TryFrom<MultiSigner> for sp_core::bls381::Public {
+	type Error = ();
+	fn try_from(signer: MultiSigner) -> Result<Self, Self::Error> {
+		match signer {
+			MultiSigner::Bls381(public) => Ok(public),
+			_ => Err(()),
 		}
 	}
 }
@@ -474,6 +514,7 @@ impl std::fmt::Display for MultiSigner {
 			Self::Sr25519(who) => write!(fmt, "sr25519: {}", who),
 			Self::Ecdsa(who) => write!(fmt, "ecdsa: {}", who),
 			Self::Eth(who) => write!(fmt, "eth: {}", who),
+			Self::Bls381(who) => write!(fmt, "bls381: {}", who),
 		}
 	}
 }
@@ -483,6 +524,14 @@ impl Verify for MultiSignature {
 	fn verify<L: Lazy<[u8]>>(&self, mut msg: L, signer: &AccountId32) -> bool {
 		let who: [u8; 32] = *signer.as_ref();
 		match self {
+			Self::Bls381 { signature, public } => {
+				MultiSigner::Bls381(*public).into_account() == *signer
+					&& <sp_core::bls381::Pair as sp_core::Pair>::verify(
+						signature,
+						msg.get(),
+						public,
+					)
+			},
 			Self::Ed25519(sig) => sig.verify(msg, &who.into()),
 			Self::Sr25519(sig) => sig.verify(msg, &who.into()),
 			Self::Ecdsa(sig) => {
@@ -1233,6 +1282,50 @@ mod tests {
 			Module(ModuleError { index: 1, error: [1, 0, 0, 0], message: Some("foo") }),
 			Module(ModuleError { index: 1, error: [1, 0, 0, 0], message: None }),
 		);
+	}
+
+	#[test]
+	fn multi_signature_existing_encodings_and_verification_are_preserved() {
+		let msg = &b"compatibility-message"[..];
+		let ed = ed25519::Pair::from_seed(&[42; 32]);
+		let sr = sr25519::Pair::from_seed(&[42; 32]);
+		let ec = ecdsa::Pair::from_seed(&[42; 32]);
+		let eth = ecdsa::KeccakPair::from_seed(&[42; 32]);
+		let cases = [
+			(MultiSignature::from(ed.sign(msg)), MultiSigner::from(ed.public())),
+			(MultiSignature::from(sr.sign(msg)), MultiSigner::from(sr.public())),
+			(MultiSignature::from(ec.sign(msg)), MultiSigner::from(ec.public())),
+			(MultiSignature::Eth(eth.sign(msg)), MultiSigner::Eth(eth.public())),
+		];
+		for (index, (signature, signer)) in cases.into_iter().enumerate() {
+			assert_eq!(signature.encode()[0], index as u8);
+			assert_eq!(signer.encode()[0], index as u8);
+			assert!(signature.verify(msg, &signer.into_account()));
+		}
+	}
+
+	#[test]
+	fn multi_signature_bls381_verify_works() {
+		let pair = sp_core::bls381::Pair::from_seed(&[42; 32]);
+		let other = sp_core::bls381::Pair::from_seed(&[43; 32]);
+		let msg = &b"test-message"[..];
+		let public = pair.public();
+		let signer = MultiSigner::from(public);
+		let account = signer.clone().into_account();
+		let sig = MultiSignature::from((pair.sign(msg), public));
+		assert!(sig.verify(msg, &account));
+		assert!(!sig.verify(&b"altered-message"[..], &account));
+		assert!(!sig.verify(msg, &MultiSigner::from(other.public()).into_account()));
+		let substituted =
+			MultiSignature::Bls381 { signature: pair.sign(msg), public: other.public() };
+		assert!(!substituted.verify(msg, &MultiSigner::from(other.public()).into_account()));
+		let malformed = MultiSignature::Bls381 { signature: Default::default(), public };
+		assert!(!malformed.verify(msg, &account));
+		assert_eq!(sig.encode()[0], 4);
+		assert_eq!(signer.encode()[0], 4);
+		assert_eq!(MultiSignature::decode(&mut &sig.encode()[..]).unwrap(), sig);
+		assert_eq!(MultiSigner::decode(&mut &signer.encode()[..]).unwrap(), signer);
+		assert_eq!(sp_core::bls381::Public::try_from(signer).unwrap(), public);
 	}
 
 	#[test]
